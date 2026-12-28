@@ -1,0 +1,10 @@
+{
+  "name": "incident-voice-relay",
+  "version": "1.0.0",
+  "description": "Incident Voice Relay by Ayomide Olaniran Timothy — Twilio Conversation Relay voice agent for incident triage and customer updates",
+  "main": "src/server.js",
+  "license": "MIT",
+  "scripts": { "start": "node src/server.js", "test": "node --test" },
+  "engines": { "node": ">=18" },
+  "dependencies": { "dotenv": "^16.4.5", "express": "^4.19.2", "express-ws": "^5.0.2" }
+}
