@@ -107,6 +107,51 @@ test("caller can reach a human at any point", () => {
   assert.equal(s.incident, undefined);
 });
 
+test("audit: negated outage is not SEV1, correction can clear down", () => {
+  let s = {}, out;
+  for (const x of ["checkout is not down, just slow", "some customers", "now", "yes"]) { out = respond(s, x); s = out.state; }
+  assert.equal(s.incident.severity, "SEV2");
+  s = {};
+  for (const x of ["checkout is down", "I don't know how many customers", "now",
+    "yes but actually it is not down, only one customer", "yes"]) { out = respond(s, x); s = out.state; }
+  assert.equal(s.incident.severity, "SEV3");
+});
+
+test("audit: human error does not escalate, unknown guess stays unknown", () => {
+  let out = respond({}, "human error broke checkout");
+  assert.equal(out.state.escalatedToHuman, undefined);
+  assert.equal(classifyImpact("I don't know, maybe all customers"), "unknown");
+});
+
+test("audit: service and duration corrections update the right field", () => {
+  let s = {}, out;
+  for (const x of ["checkout", "some customers", "now", "yes but it is login not checkout", "yes"]) { out = respond(s, x); s = out.state; }
+  assert.equal(s.incident.service, "login");
+  assert.equal(s.incident.impact, "some customers");
+  s = {};
+  for (const x of ["api", "some customers", "an hour ago", "actually 30 minutes ago", "yes"]) { out = respond(s, x); s = out.state; }
+  assert.equal(s.incident.started, "30 minutes ago");
+  assert.equal(s.incident.impact, "some customers");
+  s = {};
+  for (const x of ["api", "some customers", "now", "no, it started at 2:15", "yes"]) { out = respond(s, x); s = out.state; }
+  assert.equal(s.incident.started, "started at 2:15");
+});
+
+test("audit: empty utterance, restart variants, one-breath triage", () => {
+  let out = respond({}, "");
+  assert.match(out.reply, /did not catch/i);
+  assert.equal(out.state.service, undefined);
+  let s = {};
+  for (const x of ["api", "some customers", "now", "yes", "restart please"]) { out = respond(s, x); s = out.state; }
+  assert.match(out.reply, /Cleared/);
+  assert.equal(s.incident, undefined);
+  s = {};
+  out = respond(s, "checkout is down, all customers cannot pay, started 10 minutes ago"); s = out.state;
+  assert.match(out.reply, /read that back/i);
+  out = respond(s, "yes"); s = out.state;
+  assert.equal(s.incident.severity, "SEV1");
+});
+
 test("customer update tones", () => {
   const inc = createIncident({ service: "login", impact: "users cannot log in", started: "now" });
   assert.match(customerUpdate(inc, "plain"), /sorry/i);

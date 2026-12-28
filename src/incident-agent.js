@@ -22,11 +22,22 @@ const SEVERITIES = {
 
 const UNKNOWN_RE = /(don'?t know|do not know|not sure|unknown|can'?t tell|cannot tell|no idea|unsure|haven'?t checked|not checked)/i;
 const ALL_RE = /(all customers|everyone|every customer|nobody can|no one can|completely down|total outage)/i;
-const SOME_RE = /(some customers|(?<!how )many customers|several customers|a lot of customers|partial|degraded)/i;
+const SOME_RE = /(some customers|(?<!how )many customers|several customers|a lot of customers|a few customers|half (of )?(our |the )?customers|most customers|many users|partial|degraded)/i;
 const SINGLE_RE = /(one customer|single user|only one|just one|one user|a single)/i;
 const DOWN_RE = /(down|outage|cannot log ?in|can'?t log ?in|payments? failing|cannot pay|can'?t pay|data loss|security breach|ransomware)/i;
 const MINOR_RE = /(minor|cosmetic|workaround|small issue|low impact)/i;
-const HUMAN_RE = /\b(human|real person|live agent|operator|escalate|escalation)\b|talk to (a |someone|somebody)|speak to (a |someone|somebody)/i;
+// Only an actual request for a person escalates: "human error broke
+// checkout" and "no human needed" must never trigger escalation.
+const HUMAN_RE = /^(human|real person|live agent|operator)( please)?[.!]?$|\b(get|give|connect|transfer) me (to )?(a )?(human|real person|live agent|operator|someone|somebody)\b|\b(talk|speak) to (a )?(human|real person|live agent|operator|someone|somebody)\b|\bescalate (me|this|it)\b|\bi (want|need) (a )?(human|real person|live agent)\b/i;
+const NEGATED_DOWN_RE = /\b(not|isn'?t|is not|aren'?t|never|no longer)\s+(completely\s+|totally\s+)?(down|an outage)\b|\bno outage\b|\bpayments? (are )?not failing\b|\bcan pay\b/i;
+function hasDownEvidence(text = "") {
+  const t = String(text);
+  if (!DOWN_RE.test(t)) return false;
+  // Strip negated clauses first: "not down, just slow" is not an outage.
+  const cleaned = t.replace(/[^,.]*\b(not|isn'?t|is not|aren'?t|never|no longer|no)\b[^,.]*/gi, (clause) =>
+    NEGATED_DOWN_RE.test(clause) ? "" : clause);
+  return DOWN_RE.test(cleaned);
+}
 
 // Classify what the caller actually knows about impact.
 // Returns "unknown" | "all" | "some" | "single" | "contradictory" | "stated".
@@ -34,8 +45,11 @@ function classifyImpact(text = "") {
   const t = String(text);
   const scopes = [ALL_RE.test(t), SOME_RE.test(t), SINGLE_RE.test(t)].filter(Boolean).length;
   if (scopes > 1) return "contradictory";
-  if (DOWN_RE.test(t) && MINOR_RE.test(t)) return "contradictory";
+  if (hasDownEvidence(t) && MINOR_RE.test(t)) return "contradictory";
   if (UNKNOWN_RE.test(t) && scopes === 0) return "unknown";
+  // "I don't know, maybe all customers" is unknown scope with a guess,
+  // not confirmed all-customer impact.
+  if (UNKNOWN_RE.test(t) && /\b(maybe|might|could be|possibly|perhaps)\b/i.test(t)) return "unknown";
   if (ALL_RE.test(t)) return "all";
   if (SOME_RE.test(t)) return "some";
   if (SINGLE_RE.test(t)) return "single";
@@ -48,7 +62,7 @@ function detectSeverity(text = "", impactCertainty) {
   const certainty = impactCertainty || classifyImpact(t);
   // A service reported down / payments failing / data loss is SEV1
   // regardless of how many customers the caller can confirm.
-  if (DOWN_RE.test(t)) return "sev1";
+  if (hasDownEvidence(t)) return "sev1";
   // Unknown scope must never quietly become low severity.
   if (certainty === "unknown") return "sev2";
   if (/(slow|latency|error rate|degraded|failing for many|database)/.test(t) || certainty === "some" || certainty === "all") return "sev2";
@@ -89,8 +103,8 @@ function createIncident(state, now = new Date()) {
   // Severity uses every utterance the caller made, not only the final
   // fields: "checkout is down" must not lose the word "down" when the
   // service is stored as just "checkout" (beta feedback, 28 Dec 2026).
-  const evidence = Array.isArray(state.evidence) ? state.evidence.join(" ") : "";
-  const severity = state.severity || detectSeverity(`${evidence} ${state.service} ${state.impact}`, certainty);
+  const downFlag = state.serviceDown ? " service down" : "";
+  const severity = state.severity || detectSeverity(`${state.service} ${state.impact}${downFlag}`, certainty);
   const meta = SEVERITIES[severity];
   const id = `INC-${now.toISOString().slice(0, 10).replaceAll("-", "")}-${String(now.getUTCHours()).padStart(2, "0")}${String(now.getUTCMinutes()).padStart(2, "0")}`;
   return {
@@ -127,8 +141,16 @@ function respond(state, utterance) {
   const text = String(utterance || "").trim();
   const lower = text.toLowerCase();
   const next = { ...state };
-  // Preserve raw utterances as evidence for severity (see createIncident).
-  next.evidence = [...(Array.isArray(state.evidence) ? state.evidence : []), text].slice(-12);
+  if (!text) {
+    return { state, reply: "Sorry, I did not catch that. Could you say it again?" };
+  }
+  if (/^(restart|start over|new incident)( please)?[.!]?$/.test(lower)) {
+    return { state: {}, reply: "Cleared. Which service is affected?" };
+  }
+  // Track outage evidence as a flag, not raw history: a later correction
+  // ("not down, just slow") must be able to clear it.
+  if (hasDownEvidence(text)) next.serviceDown = true;
+  else if (NEGATED_DOWN_RE.test(lower)) next.serviceDown = false;
 
   // 4. Human escalation wins over every other step, at any point.
   if (HUMAN_RE.test(lower)) {
@@ -140,12 +162,15 @@ function respond(state, utterance) {
     };
   }
 
-  if (/^(hi|hello|hey)\b/.test(lower) && !next.service) {
+  if (/^(hi|hello|hey)( there)?[.!]?$/.test(lower) && !next.service) {
     return { state: next, reply: "Hello, this is Incident Voice Relay. Tell me what is broken, and I will triage it and draft the customer update. Which service is affected? You can say \"human\" at any time to reach a person." };
   }
 
-  if (/status|update/.test(lower) && next.incident) {
-    return { state: next, reply: customerUpdate(next.incident, /executive|boss|management/.test(lower) ? "executive" : "plain") };
+  if (next.incident) {
+    if (/^(status|update|any update|what'?s the status)( please)?[.!?]?$/.test(lower) || /\b(status|update)\b.*\b(executive|boss|management)\b/.test(lower)) {
+      return { state: next, reply: customerUpdate(next.incident, /executive|boss|management/.test(lower) ? "executive" : "plain") };
+    }
+    return { state: next, reply: `${next.incident.id} is already created and the ${next.incident.page} has been paged. Say "status" for the latest update, "human" for a person, or "restart" for a new incident.` };
   }
 
   // 2. Confirmation gate: nothing is paged until the caller confirms
@@ -165,18 +190,30 @@ function respond(state, utterance) {
         reply: `Created ${next.incident.id}, ${next.incident.severity} for ${next.incident.service}. I have paged the ${next.incident.page}.${provisional} Customer update: ${customerUpdate(next.incident)} Say “status” any time for the latest update, “human” for a person, or “restart” for a new incident.`,
       };
     }
-    if (/^(no|nope|wrong|not right)\b/.test(lower) && text.length < 30) {
+    if (/^(no|nope|wrong|not right)[.!]?$/.test(lower)) {
       return { state: next, reply: "No problem — what should I fix: the service, the customer impact, or when it started? Tell me the correct version and I will read it back again before paging anyone." };
     }
-    // A correction updates only the field it is about, then reads back
-    // again for fresh confirmation. Time corrections ("it started at
-    // 2:15, not 2:50") update the start time, never the impact.
-    const timeMatch = lower.match(/\b(?:started|start|began|since|at)\s+(?:at\s+)?(\d{1,2}:\d{2}(?:\s?[ap]m)?)/);
-    if (timeMatch && !/(customer|user|everyone|all|some|one)/.test(lower.replace(timeMatch[0], ""))) {
-      next.started = `started at ${timeMatch[1]}`;
+    // A correction updates only the field(s) it is about, then reads
+    // back again for fresh confirmation.
+    const cleaned = text.replace(/^(yes|yeah|yep|no|nope|correct|wrong)[, ]+(but |actually )?/i, "").replace(/^actually[, ]+/i, "").trim();
+    const cleanedLower = cleaned.toLowerCase();
+    const hasImpactScope = /\b(customer|customers|user|users|everyone|all|some|one|unknown|not sure)\b|don'?t know/.test(cleanedLower);
+    const timeMatch = cleanedLower.match(/\b(?:started|start|began|since|at)\s+(?:at\s+)?(\d{1,2}:\d{2}(?:\s?[ap]m)?)/);
+    const durationMatch = cleanedLower.match(/\b(\d+\s*(?:minutes?|mins?|hours?|hrs?)\s+ago|an hour ago|yesterday|this morning|this afternoon|just now)\b/);
+    // "it is login, not checkout": ignore the negated service name.
+    const serviceCorrection = detectService(cleaned.replace(/\bnot (the )?[a-z]+/gi, ""));
+    if (serviceCorrection !== "platform" && serviceCorrection !== next.service &&
+        /(it'?s|it is|service is|not the|not)\b/.test(cleanedLower) && !hasImpactScope && !timeMatch && !durationMatch) {
+      next.service = serviceCorrection;
       return { state: next, reply: readBack(next) };
     }
-    next.impact = text.slice(0, 180);
+    if ((timeMatch || durationMatch) && !hasImpactScope) {
+      next.started = timeMatch ? `started at ${timeMatch[1]}` : durationMatch[1];
+      return { state: next, reply: readBack(next) };
+    }
+    if (timeMatch) next.started = `started at ${timeMatch[1]}`;
+    else if (durationMatch && /\b(started|start|began|since)\b/.test(cleanedLower)) next.started = durationMatch[1];
+    next.impact = cleaned.slice(0, 180);
     next.impactCertainty = classifyImpact(next.impact);
     if (next.impactCertainty === "contradictory") {
       next.impact = null;
@@ -187,7 +224,18 @@ function respond(state, utterance) {
     return { state: next, reply: readBack(next) };
   }
 
-  if (!next.service) next.service = detectService(text) === "platform" && text.length > 2 ? text.slice(0, 60) : detectService(text);
+  if (!next.service) {
+    next.service = detectService(text) === "platform" && text.length > 2 ? text.slice(0, 60) : detectService(text);
+    // Caller may give everything in one breath: "checkout is down, all
+    // customers cannot pay, started 10 minutes ago." Keep all of it.
+    const certainty = classifyImpact(text);
+    if (certainty !== "stated" && certainty !== "contradictory") {
+      next.impact = text.slice(0, 180);
+      next.impactCertainty = certainty;
+    }
+    const startedMatch = lower.match(/\b(started|began|since)\b[^,.]*/);
+    if (startedMatch) next.started = startedMatch[0].slice(0, 120);
+  }
   else if (!next.impact) {
     const certainty = classifyImpact(text);
     // 3. Contradiction: clarify, never silently pick the lower reading.

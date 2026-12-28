@@ -43,8 +43,13 @@ app.post("/voice", (req, res) => {
 
 // Optional outbound trigger for judges: POST /call { "to": "+234..." }
 // Requires TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER in .env.
+// ADMIN_TOKEN is mandatory: an open /call endpoint would let anyone
+// place calls on the owner's Twilio balance.
 app.post("/call", async (req, res) => {
-  const { TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER } = process.env;
+  const { TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_PHONE_NUMBER, ADMIN_TOKEN } = process.env;
+  if (!ADMIN_TOKEN || req.headers["x-admin-token"] !== ADMIN_TOKEN) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
   if (!TWILIO_ACCOUNT_SID || !TWILIO_AUTH_TOKEN || !TWILIO_PHONE_NUMBER) {
     return res.status(501).json({ error: "Twilio credentials not configured in .env" });
   }
@@ -75,11 +80,6 @@ app.ws("/relay", (ws) => {
     if (msg.type === "prompt") {
       const state = sessions.get(callSid) || {};
       const text = msg.voicePrompt || "";
-      if (/^restart$/i.test(text.trim())) {
-        sessions.set(callSid, {});
-        ws.send(JSON.stringify({ type: "text", token: "Cleared. Which service is affected?", last: true }));
-        return;
-      }
       const out = respond(state, text);
       sessions.set(callSid, out.state);
       ws.send(JSON.stringify({ type: "text", token: out.reply, last: true }));
