@@ -86,7 +86,11 @@ function readBack(state) {
 
 function createIncident(state, now = new Date()) {
   const certainty = state.impactCertainty || classifyImpact(state.impact || "");
-  const severity = state.severity || detectSeverity(`${state.service} ${state.impact}`, certainty);
+  // Severity uses every utterance the caller made, not only the final
+  // fields: "checkout is down" must not lose the word "down" when the
+  // service is stored as just "checkout" (beta feedback, 28 Dec 2026).
+  const evidence = Array.isArray(state.evidence) ? state.evidence.join(" ") : "";
+  const severity = state.severity || detectSeverity(`${evidence} ${state.service} ${state.impact}`, certainty);
   const meta = SEVERITIES[severity];
   const id = `INC-${now.toISOString().slice(0, 10).replaceAll("-", "")}-${String(now.getUTCHours()).padStart(2, "0")}${String(now.getUTCMinutes()).padStart(2, "0")}`;
   return {
@@ -123,6 +127,8 @@ function respond(state, utterance) {
   const text = String(utterance || "").trim();
   const lower = text.toLowerCase();
   const next = { ...state };
+  // Preserve raw utterances as evidence for severity (see createIncident).
+  next.evidence = [...(Array.isArray(state.evidence) ? state.evidence : []), text].slice(-12);
 
   // 4. Human escalation wins over every other step, at any point.
   if (HUMAN_RE.test(lower)) {
@@ -145,7 +151,10 @@ function respond(state, utterance) {
   // 2. Confirmation gate: nothing is paged until the caller confirms
   //    the read-back, or corrects it.
   if (next.awaitingConfirmation && !next.incident) {
-    if (/^(yes|yeah|yep|correct|that'?s right|confirm|go ahead)\b/.test(lower)) {
+    // "Yes, but ..." is a correction, never a confirmation: the whole
+    // sentence must be heard before anyone is paged (beta feedback).
+    const isCorrection = /\b(but|actually|wait|not quite|instead)\b/.test(lower);
+    if (!isCorrection && /^(yes|yeah|yep|correct|that'?s right|confirm|go ahead)\b/.test(lower)) {
       next.awaitingConfirmation = false;
       next.incident = createIncident(next);
       const provisional = next.incident.provisional
@@ -159,8 +168,14 @@ function respond(state, utterance) {
     if (/^(no|nope|wrong|not right)\b/.test(lower) && text.length < 30) {
       return { state: next, reply: "No problem — what should I fix: the service, the customer impact, or when it started? Tell me the correct version and I will read it back again before paging anyone." };
     }
-    // Anything else is treated as a correction to the impact statement,
-    // the field most likely to be misheard, then read back again.
+    // A correction updates only the field it is about, then reads back
+    // again for fresh confirmation. Time corrections ("it started at
+    // 2:15, not 2:50") update the start time, never the impact.
+    const timeMatch = lower.match(/\b(?:started|start|began|since|at)\s+(?:at\s+)?(\d{1,2}:\d{2}(?:\s?[ap]m)?)/);
+    if (timeMatch && !/(customer|user|everyone|all|some|one)/.test(lower.replace(timeMatch[0], ""))) {
+      next.started = `started at ${timeMatch[1]}`;
+      return { state: next, reply: readBack(next) };
+    }
     next.impact = text.slice(0, 180);
     next.impactCertainty = classifyImpact(next.impact);
     if (next.impactCertainty === "contradictory") {

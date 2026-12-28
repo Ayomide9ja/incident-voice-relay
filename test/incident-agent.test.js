@@ -57,6 +57,44 @@ test("correction at read-back is re-read, not paged", () => {
   assert.equal(s.incident.provisional, true);
 });
 
+test("down evidence survives the dialogue, unknown impact still SEV1", () => {
+  // End-to-end version of the beta trace: storing service="checkout"
+  // must not lose the word "down" before severity is decided.
+  let s = {};
+  let out = respond(s, "checkout is down"); s = out.state;
+  out = respond(s, "I don't know how many customers"); s = out.state;
+  out = respond(s, "started 20 minutes ago"); s = out.state;
+  assert.match(out.reply, /read that back/i);
+  out = respond(s, "yes"); s = out.state;
+  assert.equal(s.incident.severity, "SEV1");
+  assert.equal(s.incident.provisional, true);
+});
+
+test("yes-but at read-back is a correction, not confirmation", () => {
+  let s = {};
+  let out = respond(s, "checkout"); s = out.state;
+  out = respond(s, "all customers affected"); s = out.state;
+  out = respond(s, "started an hour ago"); s = out.state;
+  out = respond(s, "yes, but actually only one customer"); s = out.state;
+  assert.equal(s.incident, undefined);
+  assert.match(out.reply, /read that back/i);
+  out = respond(s, "yes"); s = out.state;
+  assert.equal(s.incident.severity, "SEV3");
+});
+
+test("time correction updates start time, not impact", () => {
+  let s = {};
+  let out = respond(s, "api"); s = out.state;
+  out = respond(s, "some customers seeing errors"); s = out.state;
+  out = respond(s, "started at 2:50"); s = out.state;
+  out = respond(s, "yes, but it started at 2:15, not 2:50"); s = out.state;
+  assert.equal(s.incident, undefined);
+  assert.match(out.reply, /2:15/);
+  assert.match(out.reply, /some customers seeing errors/);
+  out = respond(s, "yes"); s = out.state;
+  assert.equal(s.incident.started, "started at 2:15");
+});
+
 test("caller can reach a human at any point", () => {
   let out = respond({}, "human please");
   assert.match(out.reply, /escalating you to a human/i);
