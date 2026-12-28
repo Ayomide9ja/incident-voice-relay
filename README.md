@@ -8,9 +8,10 @@ A real-time voice AI agent for the **Twilio Voice AI Hackathon (Track 1: The Voi
 
 1. Answers via **Twilio Conversation Relay** (speech-to-text + text-to-speech handled by Twilio).
 2. Asks three triage questions: affected service, customer impact, start time / recent change.
-3. Classifies severity (SEV1–SEV4) with deterministic safety rules — no invented facts.
-4. Creates an incident reference, names who gets paged, and sets the next-update time.
-5. Reads a plain-English customer update; say **“status”** for the latest update, **“restart”** for a new incident.
+3. Classifies severity (SEV1–SEV4) with deterministic safety rules — no invented facts. **Unknown impact is not low impact:** "I don't know how many customers" floors the incident at provisional SEV2 (SEV1 if the service is reported down), and contradictory answers trigger a clarification question instead of a silent downgrade.
+4. **Reads back service + impact + start time and pages only after the caller confirms** — catching speech-to-text errors before anyone is woken up.
+5. Creates an incident reference, names who gets paged, and sets the next-update time.
+6. Reads a plain-English customer update; say **“status”** for the latest update, **“human”** at any point to escalate to a person immediately, or **“restart”** for a new incident.
 
 ## Architecture
 

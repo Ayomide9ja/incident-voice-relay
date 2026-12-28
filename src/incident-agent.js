@@ -1,6 +1,17 @@
 // Incident Voice Relay — by Ayomide Olaniran Timothy
 // Deterministic incident triage core. Works without any API key;
 // an LLM can polish wording later, but safety decisions stay rule-based.
+//
+// Safety rules tightened 28 Dec 2026 after beta feedback on AI Lounge:
+//  1. Unknown impact is NOT low impact. "I don't know how many customers"
+//     never lowers severity; it floors the incident at provisional SEV2
+//     (SEV1 when the service itself is reported down / payments failing).
+//  2. Read back service + impact + start before paging, and page only
+//     after the caller confirms — catches speech-to-text errors early.
+//  3. Contradictory answers (e.g. "all customers" and "only one user")
+//     trigger a clarification question instead of a silent classification.
+//  4. A caller can ask for a human at any point and is escalated
+//     immediately, without finishing triage first.
 
 const SEVERITIES = {
   sev1: { label: "SEV1", slaMinutes: 15, page: "incident commander and on-call engineer" },
@@ -9,11 +20,39 @@ const SEVERITIES = {
   sev4: { label: "SEV4", slaMinutes: 1440, page: "backlog owner" },
 };
 
-function detectSeverity(text = "") {
-  const t = text.toLowerCase();
-  if (/(down|outage|all customers|cannot log ?in|payments? failing|data loss|security breach|ransomware)/.test(t)) return "sev1";
-  if (/(slow|latency|error rate|some customers|degraded|failing for many|database)/.test(t)) return "sev2";
-  if (/(one customer|single user|workaround|minor|cosmetic)/.test(t)) return "sev3";
+const UNKNOWN_RE = /(don'?t know|do not know|not sure|unknown|can'?t tell|cannot tell|no idea|unsure|haven'?t checked|not checked)/i;
+const ALL_RE = /(all customers|everyone|every customer|nobody can|no one can|completely down|total outage)/i;
+const SOME_RE = /(some customers|(?<!how )many customers|several customers|a lot of customers|partial|degraded)/i;
+const SINGLE_RE = /(one customer|single user|only one|just one|one user|a single)/i;
+const DOWN_RE = /(down|outage|cannot log ?in|can'?t log ?in|payments? failing|cannot pay|can'?t pay|data loss|security breach|ransomware)/i;
+const MINOR_RE = /(minor|cosmetic|workaround|small issue|low impact)/i;
+const HUMAN_RE = /\b(human|real person|live agent|operator|escalate|escalation)\b|talk to (a |someone|somebody)|speak to (a |someone|somebody)/i;
+
+// Classify what the caller actually knows about impact.
+// Returns "unknown" | "all" | "some" | "single" | "contradictory" | "stated".
+function classifyImpact(text = "") {
+  const t = String(text);
+  const scopes = [ALL_RE.test(t), SOME_RE.test(t), SINGLE_RE.test(t)].filter(Boolean).length;
+  if (scopes > 1) return "contradictory";
+  if (DOWN_RE.test(t) && MINOR_RE.test(t)) return "contradictory";
+  if (UNKNOWN_RE.test(t) && scopes === 0) return "unknown";
+  if (ALL_RE.test(t)) return "all";
+  if (SOME_RE.test(t)) return "some";
+  if (SINGLE_RE.test(t)) return "single";
+  if (UNKNOWN_RE.test(t)) return "unknown";
+  return "stated";
+}
+
+function detectSeverity(text = "", impactCertainty) {
+  const t = String(text).toLowerCase();
+  const certainty = impactCertainty || classifyImpact(t);
+  // A service reported down / payments failing / data loss is SEV1
+  // regardless of how many customers the caller can confirm.
+  if (DOWN_RE.test(t)) return "sev1";
+  // Unknown scope must never quietly become low severity.
+  if (certainty === "unknown") return "sev2";
+  if (/(slow|latency|error rate|degraded|failing for many|database)/.test(t) || certainty === "some" || certainty === "all") return "sev2";
+  if (certainty === "single" || MINOR_RE.test(t)) return "sev3";
   return "sev3";
 }
 
@@ -32,19 +71,32 @@ function detectService(text = "") {
 
 function nextQuestion(state) {
   if (!state.service) return "Which service is affected — for example checkout, login, database, API, or the website?";
-  if (!state.impact) return "What is the customer impact right now? Are all customers affected, or only some?";
+  if (!state.impact) return "What is the customer impact right now? Are all customers affected, only some, or do you not know yet? Saying you do not know is fine — I will treat it as unknown, not low impact.";
   if (!state.started) return "When did this start, and did anything change just before it — a deploy, config change, or traffic surge?";
   return null;
 }
 
+function readBack(state) {
+  const certainty = state.impactCertainty || classifyImpact(state.impact || "");
+  const impactLine = certainty === "unknown"
+    ? `customer impact is not confirmed yet — you said: "${state.impact}" — so I am treating scope as unknown, not low impact`
+    : `customer impact: "${state.impact}"`;
+  return `Before I page anyone, let me read that back. Service: ${state.service}. ${impactLine}. Started: ${state.started}. Is that correct? Say yes to page the team, or tell me what to fix. You can also say "human" at any time.`;
+}
+
 function createIncident(state, now = new Date()) {
-  const severity = state.severity || detectSeverity(`${state.service} ${state.impact}`);
+  const certainty = state.impactCertainty || classifyImpact(state.impact || "");
+  const severity = state.severity || detectSeverity(`${state.service} ${state.impact}`, certainty);
   const meta = SEVERITIES[severity];
   const id = `INC-${now.toISOString().slice(0, 10).replaceAll("-", "")}-${String(now.getUTCHours()).padStart(2, "0")}${String(now.getUTCMinutes()).padStart(2, "0")}`;
   return {
     id,
     service: state.service || "platform",
     impact: state.impact || "under investigation",
+    impactCertainty: certainty,
+    // Provisional = severity may rise once scope is confirmed; it never
+    // starts low just because the caller could not confirm scope.
+    provisional: certainty === "unknown",
     started: state.started || "just reported",
     severity: meta.label,
     page: meta.page,
@@ -55,13 +107,16 @@ function createIncident(state, now = new Date()) {
 }
 
 function customerUpdate(incident, tone = "plain") {
+  const scope = incident.impactCertainty === "unknown"
+    ? " We are still confirming how many customers are affected, and we are treating this with urgency until we know."
+    : "";
   if (tone === "executive") {
-    return `${incident.id}: ${incident.severity} on ${incident.service}. Impact: ${incident.impact}. We have paged the ${incident.page}. Next executive update in ${incident.nextUpdateMinutes} minutes.`;
+    return `${incident.id}: ${incident.severity}${incident.provisional ? " (provisional — impact scope unconfirmed)" : ""} on ${incident.service}. Impact: ${incident.impact}.${scope} We have paged the ${incident.page}. Next executive update in ${incident.nextUpdateMinutes} minutes.`;
   }
   if (tone === "technical") {
-    return `${incident.id} ${incident.severity} ${incident.service}: ${incident.impact}. Started: ${incident.started}. Status: investigating. Owner paged: ${incident.page}. Next update in ${incident.nextUpdateMinutes} minutes.`;
+    return `${incident.id} ${incident.severity} ${incident.service}: ${incident.impact}. Impact certainty: ${incident.impactCertainty || "stated"}. Started: ${incident.started}. Status: investigating. Owner paged: ${incident.page}. Next update in ${incident.nextUpdateMinutes} minutes.`;
   }
-  return `We are sorry — ${incident.service} is having a problem: ${incident.impact}. Our engineers are investigating now, and we will update you again within ${incident.nextUpdateMinutes} minutes. Reference: ${incident.id}.`;
+  return `We are sorry — ${incident.service} is having a problem: ${incident.impact}.${scope} Our engineers are investigating now, and we will update you again within ${incident.nextUpdateMinutes} minutes. Reference: ${incident.id}.`;
 }
 
 function respond(state, utterance) {
@@ -69,25 +124,72 @@ function respond(state, utterance) {
   const lower = text.toLowerCase();
   const next = { ...state };
 
-  if (/^(hi|hello|hey)\b/.test(lower) && !next.service) {
-    return { state: next, reply: "Hello, this is Incident Voice Relay. Tell me what is broken, and I will triage it and draft the customer update. Which service is affected?" };
+  // 4. Human escalation wins over every other step, at any point.
+  if (HUMAN_RE.test(lower)) {
+    next.escalatedToHuman = true;
+    const ref = next.incident ? ` Your reference is ${next.incident.id}.` : "";
+    return {
+      state: next,
+      reply: `Of course — I am escalating you to a human now and passing over everything you have told me so far, so you do not have to repeat yourself.${ref} Please stay on the line.`,
+    };
   }
-  if (!next.service) next.service = detectService(text) === "platform" && text.length > 2 ? text.slice(0, 60) : detectService(text);
-  else if (!next.impact) next.impact = text.slice(0, 180);
-  else if (!next.started) next.started = text.slice(0, 120);
+
+  if (/^(hi|hello|hey)\b/.test(lower) && !next.service) {
+    return { state: next, reply: "Hello, this is Incident Voice Relay. Tell me what is broken, and I will triage it and draft the customer update. Which service is affected? You can say \"human\" at any time to reach a person." };
+  }
 
   if (/status|update/.test(lower) && next.incident) {
     return { state: next, reply: customerUpdate(next.incident, /executive|boss|management/.test(lower) ? "executive" : "plain") };
   }
 
+  // 2. Confirmation gate: nothing is paged until the caller confirms
+  //    the read-back, or corrects it.
+  if (next.awaitingConfirmation && !next.incident) {
+    if (/^(yes|yeah|yep|correct|that'?s right|confirm|go ahead)\b/.test(lower)) {
+      next.awaitingConfirmation = false;
+      next.incident = createIncident(next);
+      const provisional = next.incident.provisional
+        ? " Severity is provisional because impact scope is unconfirmed — it will only move up if confirmation shows wider impact, never down for lack of information."
+        : "";
+      return {
+        state: next,
+        reply: `Created ${next.incident.id}, ${next.incident.severity} for ${next.incident.service}. I have paged the ${next.incident.page}.${provisional} Customer update: ${customerUpdate(next.incident)} Say “status” any time for the latest update, “human” for a person, or “restart” for a new incident.`,
+      };
+    }
+    if (/^(no|nope|wrong|not right)\b/.test(lower) && text.length < 30) {
+      return { state: next, reply: "No problem — what should I fix: the service, the customer impact, or when it started? Tell me the correct version and I will read it back again before paging anyone." };
+    }
+    // Anything else is treated as a correction to the impact statement,
+    // the field most likely to be misheard, then read back again.
+    next.impact = text.slice(0, 180);
+    next.impactCertainty = classifyImpact(next.impact);
+    if (next.impactCertainty === "contradictory") {
+      next.impact = null;
+      next.impactCertainty = null;
+      next.awaitingConfirmation = false;
+      return { state: next, reply: "I want to get this right: that sounded like both wide impact and a single user. Which is it — all customers, some customers, one customer, or do you not know yet?" };
+    }
+    return { state: next, reply: readBack(next) };
+  }
+
+  if (!next.service) next.service = detectService(text) === "platform" && text.length > 2 ? text.slice(0, 60) : detectService(text);
+  else if (!next.impact) {
+    const certainty = classifyImpact(text);
+    // 3. Contradiction: clarify, never silently pick the lower reading.
+    if (certainty === "contradictory") {
+      return { state: next, reply: "I want to get this right: that sounded like both wide impact and a single user. Which is it — all customers, some customers, one customer, or do you not know yet? Unknown is a safe answer; I will not treat it as low impact." };
+    }
+    next.impact = text.slice(0, 180);
+    next.impactCertainty = certainty;
+  }
+  else if (!next.started) next.started = text.slice(0, 120);
+
   const q = nextQuestion(next);
   if (q) return { state: next, reply: q };
 
-  if (!next.incident) next.incident = createIncident(next);
-  return {
-    state: next,
-    reply: `Created ${next.incident.id}, ${next.incident.severity} for ${next.incident.service}. I have paged the ${next.incident.page}. Customer update: ${customerUpdate(next.incident)} Say “status” any time for the latest update, or “restart” for a new incident.`,
-  };
+  // All three answers collected: read back and wait for confirmation.
+  next.awaitingConfirmation = true;
+  return { state: next, reply: readBack(next) };
 }
 
-module.exports = { SEVERITIES, detectSeverity, detectService, createIncident, customerUpdate, respond };
+module.exports = { SEVERITIES, classifyImpact, detectSeverity, detectService, createIncident, customerUpdate, readBack, respond };
